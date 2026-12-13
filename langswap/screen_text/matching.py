@@ -38,7 +38,7 @@ def _block(rows):
         "id": rows[0]["id"],
         "start": min(t["start"] for t in rows),
         "end": max(t["end"] for t in rows),
-        "source": " ".join(t["text"] for t in rows),
+        "source": "\n".join(t["text"] for t in rows),
         "confidence": min(t["confidence"] for t in rows),
         "boxes": [t["box"] for t in rows],
         "samples": rows[0]["samples"],

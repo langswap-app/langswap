@@ -250,6 +250,19 @@ def test_keep_adjacent_heading_separate_from_spoken_card():
     subs, labels, review = plan(
         tracks, [cue("Doctors can apply.", "Врачи могут подать заявку.")], "all"
     )
-    assert [s["source"] for s in subs] == ["Doctors can apply"]
+    assert [s["source"] for s in subs] == ["Doctors can\napply"]
     assert [s["source"] for s in labels] == ["Quiz"]
     assert not review
+
+
+def test_a_name_and_job_title_keep_their_layout_in_the_label_prompt():
+    rows = [
+        row(1, "Jane Doe", box=(0.10, 0.67, 0.20, 0.055)),
+        row(2, "Engineer", box=(0.10, 0.74, 0.24, 0.04)),
+    ]
+    subs, labels, review = plan(rows, [], "all")
+    assert not subs and not review
+    translate = Mock(return_value="Джейн Доу\nИнженер")
+    assert not list(screen_text._translate_labels(labels, [], translate, "en", "ru"))
+    translate.assert_called_once_with("Jane Doe\nEngineer", [], "en", "ru")
+    assert labels[0]["text"] == "Джейн Доу\nИнженер"
