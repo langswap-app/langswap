@@ -9,6 +9,7 @@ import pytest
 
 from langswap.ml.speech_to_text_service.asr_vad_client import (
     VADWhisperASR,
+    _group_words_by_vad,
 )
 from langswap.ml.speech_to_text_service.short_replies import (
     _reply_windows,
@@ -62,6 +63,7 @@ def test_transcribe_recovers_brief_turns_before_grouping(monkeypatch):
         "Yes! Let's start.",
         "Wait. Stop.",
     ]
+    assert output.segments[1].start == 1.4
     assert output.segments[1].words[1]["start"] == 2
     first, retry = asr.asr_model.transcribe.call_args_list
     assert first.kwargs["language"] is None
@@ -87,7 +89,7 @@ def test_retry_restores_absolute_time_and_clamps_to_original_gap():
     )
     assert result == [
         original[0],
-        {"word": "Да.", "start": 61.5, "end": 62},
+        {"word": "Да.", "start": 61.5, "end": 62, "recovered": True},
         original[1],
     ]
 
@@ -146,3 +148,24 @@ def test_lazy_decoder_failure_keeps_the_initial_transcript():
     model = Mock()
     model.transcribe.return_value = fail(), None
     assert recover_short_replies(model, [], "ru", original, [(1.5, 2.5)]) is original
+
+
+def test_reply_in_continuous_vad_region_starts_a_new_turn():
+    left, right = anchors()
+    reply = {"word": "Да.", "start": 1.5, "end": 1.9, "recovered": True}
+    groups = _group_words_by_vad([left, reply, right], [(0, 2.6)])
+    assert [(s["text"], s["start"], s["end"]) for s in groups] == [
+        ("Есть?", 0, 1),
+        ("Да. Точно.", 1.5, 2.6),
+    ]
+    # A regular word, or a reply without a pause, must leave the region intact.
+    for w in (dict(reply, recovered=False), dict(reply, start=1.1)):
+        assert len(_group_words_by_vad([left, w, right], [(0, 2.6)])) == 1
+
+
+def test_recovered_onset_does_not_erase_the_previous_pause():
+    left, right = anchors()
+    reply = {"word": "Да.", "start": 1.3, "end": 1.9, "recovered": True}
+    groups = _group_words_by_vad([left, reply, right], [(0, 1.2), (1.6, 2.6)])
+    assert groups[0]["end"] == 1.2
+    assert groups[1]["start"] == 1.45

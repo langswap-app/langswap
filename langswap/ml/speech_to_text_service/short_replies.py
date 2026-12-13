@@ -74,7 +74,12 @@ def _match_reply(retry, offset, left, right, speech):
         if not 100 <= round(1000 * (end - start)) <= 1000:
             continue
         if any(_overlap_ms(start, end, r) >= 100 for r in speech):
-            return {"word": word.word.strip(), "start": float(start), "end": float(end)}
+            return {
+                "word": word.word.strip(),
+                "start": float(start),
+                "end": float(end),
+                "recovered": True,
+            }
     return None
 
 
@@ -115,3 +120,21 @@ def recover_short_replies(model, audio, language, words, regions):
             result.append(insertions[i])
         result.append(word)
     return result
+
+
+def split_at_replies(bucket, start, end, previous_end):
+    """Preserve a pause before a recovered reply even when VAD joined two turns."""
+    first = 0
+    for i, word in enumerate(bucket):
+        if not word.get("recovered"):
+            continue
+        onset = word["start"]
+        if i == 0:
+            # VAD can miss the beginning of a short word. Keep the preceding pause.
+            start = min(start, max(onset, previous_end + PAUSE_THRESHOLD_SECONDS))
+            continue
+        last = bucket[i - 1]["end"]
+        if start < last and last + PAUSE_THRESHOLD_SECONDS <= onset < end:
+            yield start, last, bucket[first:i]
+            first, start = i, onset
+    yield start, end, bucket[first:]
