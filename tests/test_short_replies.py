@@ -155,7 +155,7 @@ def test_reply_in_continuous_vad_region_starts_a_new_turn():
     reply = {"word": "Да.", "start": 1.5, "end": 1.9, "recovered": True}
     groups = _group_words_by_vad([left, reply, right], [(0, 2.6)])
     assert [(s["text"], s["start"], s["end"]) for s in groups] == [
-        ("Есть?", 0, 1),
+        ("Есть?", 0, 1.25),
         ("Да. Точно.", 1.5, 2.6),
     ]
     # A regular word, or a reply without a pause, must leave the region intact.
@@ -180,7 +180,21 @@ def test_next_question_is_not_part_of_the_recovered_turn():
         [left, reply, right, next_question, more], [(0, 4.6)]
     )
     assert [(s["text"], s["start"], s["end"]) for s in groups] == [
-        ("Есть?", 0, 1),
-        ("Да. Точно.", 1.5, 2.5),
+        ("Есть?", 0, 1.25),
+        ("Да. Точно.", 1.5, 2.55),
         ("Когда? Завтра.", 2.8, 4.6),
     ]
+
+
+def test_following_word_straddling_vad_boundary_joins_next_phrase():
+    reply = {"word": "Yes.", "start": 0, "end": 0.5, "recovered": True}
+    tail = {"word": "Correct.", "start": 0.6, "end": 1.2}
+    next_word = {"word": "What", "start": 1.5, "end": 2.1}
+    last = {"word": "else?", "start": 2.1, "end": 2.6}
+    words = [reply, tail, next_word, last]
+    groups = _group_words_by_vad(words, [(0, 1.8), (2, 2.7)])
+    assert [(s["text"], s["start"], s["end"]) for s in groups] == [
+        ("Yes. Correct.", 0, 1.75),
+        ("What else?", 2, 2.7),
+    ]
+    assert [w for s in groups for w in s["words"]] == words

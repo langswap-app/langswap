@@ -84,18 +84,14 @@ def _group_words_by_vad(words: list[dict], regions: list[tuple]) -> list[dict]:
         buckets[best].append(w)
 
     segments = []
-    for (rs, re), bucket in zip(regions, buckets):
-        if not bucket:
-            continue
-        prev_end = segments[-1]["end"] if segments else -PAUSE_THRESHOLD_SECONDS
-        for start, end, group in split_at_replies(bucket, rs, re, prev_end):
-            segments.append({
-                "text": " ".join(w["word"] for w in group).strip(),
-                "start": float(start),
-                "end": float(end),
-                "words": group,
-                "speaker": group[0].get("speaker", "SPEAKER_00"),
-            })
+    for start, end, group in split_at_replies(buckets, regions):
+        segments.append({
+            "text": " ".join(w["word"] for w in group).strip(),
+            "start": float(start),
+            "end": float(end),
+            "words": group,
+            "speaker": group[0].get("speaker", "SPEAKER_00"),
+        })
     return segments
 
 

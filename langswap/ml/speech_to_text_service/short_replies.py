@@ -122,21 +122,38 @@ def recover_short_replies(model, audio, language, words, regions):
     return result
 
 
-def split_at_replies(bucket, start, end, previous_end):
-    """Keep word-level pauses on either side of a recovered turn."""
-    first = 0
-    for i, word in enumerate(bucket):
-        # Stop at the next pause too. A question from the next speaker must
-        # not become part of the recovered answer's voice reference.
-        if not (word.get("recovered") or bucket[first].get("recovered")):
+def split_at_replies(buckets, regions):
+    """Preserve pauses around recovered turns in the temporary VAD buckets."""
+    pause = PAUSE_THRESHOLD_SECONDS
+    previous_end = -pause
+    for j, ((start, end), bucket) in enumerate(zip(regions, buckets)):
+        if not bucket:
             continue
-        onset = word["start"]
-        if i == 0:
-            # VAD can miss the beginning of a short word. Keep the preceding pause.
-            start = min(start, max(onset, previous_end + PAUSE_THRESHOLD_SECONDS))
-            continue
-        last = bucket[i - 1]["end"]
-        if start < last and last + PAUSE_THRESHOLD_SECONDS <= onset < end:
-            yield start, last, bucket[first:i]
+        if bucket[0].get("recovered"):
+            # VAD may miss the beginning of a very short word.
+            start = min(start, max(bucket[0]["start"], previous_end + pause))
+        first = 0
+        for i in range(1, len(bucket)):
+            word = bucket[i]
+            if not (word.get("recovered") or bucket[first].get("recovered")):
+                continue
+            last, onset = bucket[i - 1]["end"], word["start"]
+            if not (start < last and last + pause <= onset < end):
+                continue
+
+            # A word straddling the next VAD boundary after a pause belongs
+            # with the next phrase. Preserve the actual speech edge here.
+            if i == len(bucket) - 1 and j + 1 < len(regions):
+                next_start = regions[j + 1][0]
+                if word["end"] > next_start:
+                    buckets[j + 1].insert(0, bucket.pop())
+                    end = min(end, next_start - pause)
+                    break
+
+            # Whisper can timestamp word endings early. Leave up to 400 ms
+            # for the final syllable in the voice sample, without eating the pause.
+            cut = min(last + 0.4, onset - pause)
+            yield start, cut, bucket[first:i]
             first, start = i, onset
-    yield start, end, bucket[first:]
+        yield start, end, bucket[first:]
+        previous_end = end
