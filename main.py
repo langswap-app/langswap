@@ -1,10 +1,13 @@
 """langswap command-line entrypoint.
 
-Two subcommands:
+Three subcommands:
 
     # Run the full pipeline on a LOCAL video file (no S3/AWS) — for dev/testing.
     python main.py local in.mp4 english russian
     python main.py local in.mp4 english --tts omnivoice --stop-after asr
+
+    # Render on-screen text using a finished job's dub.
+    python main.py screen data/<id> --screen-text all
 
     # Run the S3/RunPod-style pipeline from a JSON job file (needs AWS creds).
     python main.py runpod --input-file tests/fixtures/test_input.json
@@ -16,7 +19,6 @@ by ``serverless.py`` and the batch scripts); this file is only the CLI surface.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import logging
 import os
 import traceback
@@ -31,11 +33,6 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("langswap.main")
-
-
-def _id_for(video_path: str) -> str:
-    """Derive a stable ID from the input path so caches survive re-runs."""
-    return hashlib.md5(str(video_path).encode("utf-8")).hexdigest()[:12]
 
 
 def _pick_device(want: str) -> str:
@@ -64,21 +61,23 @@ def run_local(
     dubbing_algo: str,
     skip_diarization: bool,
     stop_after: str | None,
+    screen_text: str = "off",
+    ocr_language: str | None = None,
 ) -> int:
     """Run the pipeline against a local file, one stage at a time, with verbose
     logging.  Intermediate JSON outputs are cached under ``data/<id>/`` so reruns
     skip stages that already succeeded.  Returns a process exit code."""
     from langswap.file_repository import LocalOnlyFileRepository
     from langswap.pipeline_models.models import TranslationPipelineConfig
-    from langswap.translation_pipeline import VideoTranslationPipeline
+    from langswap.translation_pipeline import VideoTranslationPipeline, local_job_id
 
     video_path = Path(video).expanduser().resolve()
     if not video_path.exists():
         log.error("Video not found: %s", video_path)
         return 2
 
-    public_id = _id_for(str(video_path))
     base_dir = os.environ.get("LANGSWAP_DATA_DIR", "data")
+    public_id = local_job_id(video_path, base_dir, source_lang, target_lang)
     repo = LocalOnlyFileRepository(public_id, base_dir)
 
     resolved_device = _pick_device(device)
@@ -100,6 +99,8 @@ def run_local(
         skip_diarization=skip_diarization,
         asr_backend=asr_backend,
         translation_backend=translation_backend,
+        screen_text=screen_text,
+        ocr_language=ocr_language,
     )
 
     pipeline = VideoTranslationPipeline(config=config, file_repository=repo)
@@ -155,6 +156,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_local.add_argument("--stop-after", default=None,
                          choices=["asr", "translation", "tts", "merge", "srt"])
 
+    from langswap.screen_text import MODES
+    p_screen = sub.add_parser("screen", help="Change on-screen text using an existing dub.")
+    p_screen.add_argument("job_dir", type=Path, help="Completed local job directory")
+    p_screen.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
+    p_screen.add_argument("--translation", choices=["llamacpp", "openai"],
+                          help="Override the saved backend for labels in this export only")
+    for command in (p_local, p_screen):
+        command.add_argument("--screen-text", choices=MODES, default="off",
+                             required=command is p_screen, help="On-screen text processing mode")
+        command.add_argument("--ocr-language", help="Tesseract language pack override, e.g. rus+eng")
+
     # runpod -------------------------------------------------------------
     p_runpod = sub.add_parser("runpod", help="Run the S3/RunPod pipeline from a JSON job file.")
     p_runpod.add_argument("--input-file", default="tests/fixtures/test_input.json",
@@ -179,11 +191,25 @@ def main() -> int:
                 dubbing_algo=args.dubbing,
                 skip_diarization=not args.with_diarization,
                 stop_after=args.stop_after,
+                screen_text=args.screen_text,
+                ocr_language=args.ocr_language,
             )
         except Exception:
             log.exception("Fatal error")
             traceback.print_exc()
             return 1
+
+    if args.command == "screen":
+        from langswap import editor
+        from langswap.screen_text import render_saved
+        folder = args.job_dir.expanduser().resolve()
+        session = editor.load_job(str(folder.parent), folder.name)
+        if args.translation:
+            session.config.translation_backend = args.translation
+        result = render_saved(session, args.screen_text, ocr_language=args.ocr_language,
+                              device=_pick_device(args.device))
+        log.info("OUTPUT VIDEO: %s", result)
+        return 0
 
     if args.command == "runpod":
         from langswap.api import test_video_translation_local

@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import torch
 import torchaudio
@@ -14,20 +16,62 @@ from langswap.ml.video_dubbing_manager import VideoDubbingManager
 from langswap.ml.ffmpeg import FFmpegClient
 from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
 
+from pathlib import Path
 from typing import List
 
 
-    
+def _language_mismatch(directory, source_lang, target_lang):
+    # The local CLI and Gradio key jobs by input path. Never combine a previous
+    # dub and captions with labels translated to a different target language.
+    path = directory / "config.json"
+    if not path.exists():
+        return
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    detected = directory / "lang_detect_info.json"
+    if not saved.get("source_lang") and detected.exists():
+        saved["source_lang"] = json.loads(detected.read_text(encoding="utf-8")).get("detected_language")
+
+    def canonical(name):
+        name = name.strip().casefold().replace("_", "-")
+        if len(name) <= 3:
+            try:
+                return map_language_to_code(name, system="reverse_from_whisper")
+            except FileNotFoundError:
+                # Older installations resolve the map relative to the working directory.
+                pass
+        return name
+
+    for key, new in (("target_lang", target_lang), ("source_lang", source_lang)):
+        old = saved.get(key)
+        if old and new and canonical(old) != canonical(new):
+            return (
+                f"Cached job {directory} uses {key}={old!r}, requested {new!r}. "
+                "Choose a new job ID or a different data directory to keep both dubs."
+            )
+
+
+def local_job_id(video_path, base_dir, source_lang, target_lang):
+    """Keep legacy jobs accessible and isolate other language pairs for this video."""
+    original = hashlib.md5(str(video_path).encode("utf-8")).hexdigest()[:12]
+    if not _language_mismatch(Path(base_dir) / original, source_lang, target_lang):
+        return original
+    key = json.dumps([str(video_path), source_lang, target_lang])
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
 class VideoTranslationPipeline:
-    def __init__(self, config: TranslationPipelineConfig, file_repository):
+    def __init__(self, config: TranslationPipelineConfig, file_repository, *, persist_config=True):
         self.config = config
-        
+        # ASR normalizes e.g. zh-Hant to zh. OCR needs the original script choice.
+        self._screen_source_language = config.source_lang
         self._file_repository = file_repository
-        config_file = os.path.join(self._file_repository.directory, "config.json")
-        save_config_to_json(config, config_file)
-        config_file = self._file_repository.get_file("config.json")
-        self._file_repository.save_file(config_file)
-        
+        if persist_config:
+            directory = Path(file_repository.directory)
+            conflict = _language_mismatch(directory, config.source_lang, config.target_lang)
+            if conflict:
+                raise ValueError(conflict)
+            save_config_to_json(config, directory / "config.json")
+            file_repository.save_file(file_repository.get_file("config.json"))
 
         file = RemoteFile(
             file_path=self.config.source_video_path,
@@ -51,7 +95,7 @@ class VideoTranslationPipeline:
             backend=getattr(self.config, 'asr_backend', 'vad'),
         )
         self.video_translation = stt_manager.extract_and_transcribe(self.video_translation, num_speakers=self.config.num_speakers)
-        if self.config.source_lang != None:
+        if self.config.source_lang is not None and self.video_translation.source_lang_code:
             self.config.source_lang = map_language_to_code(self.video_translation.source_lang_code, system="reverse_from_whisper")
         
 
@@ -76,6 +120,28 @@ class VideoTranslationPipeline:
                                                         source_lang=self.config.source_lang,
                                                         target_lang=self.config.target_lang)
     
+    def apply_screen_text(self, original, destination, mode, *, ocr_language=None, device=None):
+        from langswap.screen_text import process
+
+        manager = None
+
+        def translate_label(text, context, source, target):
+            nonlocal manager
+            if manager is None:
+                manager = TranslationManager(
+                    self.config.public_id, self._file_repository,
+                    device=device or self.config.device, logger=self.logger,
+                    backend=self.config.translation_backend,
+                )
+            return manager.translate_label(text, context, source, target)
+
+        return process(
+            original, destination, self.video_translation.translated_texts,
+            mode=mode, source_language=self._screen_source_language or self.video_translation.source_lang_code,
+            target_language=self.config.target_lang, translate_label=translate_label,
+            ocr_language=ocr_language or self.config.ocr_language,
+        )
+
     def _merge(self, merge_pipeline="stretch_whole"):
         video_dubbing_manager = VideoDubbingManager(self._file_repository, self.logger)
         vocals_audio = self.video_translation.background_audio["vocals.wav"]
@@ -132,15 +198,20 @@ class VideoTranslationPipeline:
         base, extension = os.path.splitext(self.video_translation.source_file.file_path)
 
         if extension.lower() not in self.audio_extensions:
-            FFmpegClient().replace_audio(source_video,
-                                        result_audio.file_path,
-                                        resulted_video.file_path,
-                                        )
+            mode = self.config.screen_text
+            clean_dub = resulted_video.file_path
+            if mode != "off":
+                clean_dub = str(Path(clean_dub).with_name("dub_without_text.mp4"))
+            FFmpegClient().replace_audio(source_video, result_audio.file_path, clean_dub)
+            if mode != "off":
+                self.apply_screen_text(clean_dub, resulted_video.file_path, mode)
+                report = self._file_repository.get_file("resulted_video.screen.json")
+                self._file_repository.save_file(report, force=True)
             # When a watermark follows, it rewrites this file and re-uploads it
             # below, so uploading here would push the same (large) MP4 to S3
             # twice.  Upload once: now if there's no watermark, after it if there is.
             if not self.config.watermark:
-                self._file_repository.save_file(resulted_video)
+                self._file_repository.save_file(resulted_video, force=True)
 
         if self.config.watermark:
             self.logger.file_logger.info("Step: add watermark to the video")
@@ -152,6 +223,7 @@ class VideoTranslationPipeline:
 
         new_video_translation = VideoTranslation(
             public_id=self.video_translation.public_id,
+            source_lang_code=self.video_translation.source_lang_code,
             source_file=self.video_translation.source_file,
             extracted_audio=self.video_translation.extracted_audio,
             background_audio=self.video_translation.background_audio,
@@ -230,19 +302,31 @@ class ChangeManager:
         return updates
     
     def apply_update_translations(self, updates: List[TraslationUpdate]):
-        for update in updates:
-            self.video_translation.translated_texts[update.index].translation = update.text
-        json_segments = [{"translation": seg.translation, "text": seg.text} for seg in self.video_translation.translated_texts]
-        self.video_translation_pipeline.logger.log_json(file_name="translations.json", data=json_segments)
-        
-        tts_manager = TextToSpeechManager(self.video_translation_pipeline.config.public_id, self.video_translation_pipeline._file_repository, device=self.video_translation_pipeline.config.device, logger=self.video_translation_pipeline.logger, tts_sample_rate=24000, tts_name=self.video_translation_pipeline.config.tts_model)
+        pipeline = self.video_translation_pipeline
+        repo = pipeline._file_repository
+        config = pipeline.config
+        tts_manager = TextToSpeechManager(
+            config.public_id, repo, device=config.device, logger=pipeline.logger,
+            tts_sample_rate=24000, tts_name=config.tts_model,
+        )
         vocals_path = self.video_translation.background_audio["vocals.wav"]
+        segments = self.video_translation.translated_texts
         for update in updates:
-            tts_manager.synthesize_segment(self.video_translation.translated_texts[update.index], target_lang=self.video_translation_pipeline.config.target_lang, vocals_path=vocals_path)
-        tts_manager.clear_result_video(self.video_translation_pipeline._file_repository.directory + "/resulted_video.mp4")
-        
-        self.video_translation = self.video_translation_pipeline._merge(self.video_translation_pipeline.config.dubbing_algo)
+            segment = segments[update.index]
+            segment.translation = update.text
+            tts_manager.synthesize_segment(
+                segment, target_lang=config.target_lang, vocals_path=vocals_path,
+            )
+
+        self.video_translation = pipeline._merge(config.dubbing_algo)
+        # Future updates can land on a different worker. Persist the words and
+        # regenerated audio together, after the edited render has succeeded.
+        pipeline.logger.log_json(
+            file_name="translations.json",
+            data=[{"translation": s.translation, "text": s.text} for s in segments],
+        )
+        for update in updates:
+            path = os.path.relpath(segments[update.index].generated_file, repo.directory)
+            repo.save_file(repo.get_file(path), force=True)
+        repo.save_file(repo.get_file("translations.json"), force=True)
         return self.video_translation
-        
-        
-    
