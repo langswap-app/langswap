@@ -169,3 +169,18 @@ def test_recovered_onset_does_not_erase_the_previous_pause():
     groups = _group_words_by_vad([left, reply, right], [(0, 1.2), (1.6, 2.6)])
     assert groups[0]["end"] == 1.2
     assert groups[1]["start"] == 1.45
+
+
+def test_next_question_is_not_part_of_the_recovered_turn():
+    left, right = anchors()
+    reply = {"word": "Да.", "start": 1.5, "end": 1.9, "recovered": True}
+    next_question = {"word": "Когда?", "start": 2.8, "end": 3.5}
+    more = {"word": "Завтра.", "start": 4, "end": 4.5}
+    groups = _group_words_by_vad(
+        [left, reply, right, next_question, more], [(0, 4.6)]
+    )
+    assert [(s["text"], s["start"], s["end"]) for s in groups] == [
+        ("Есть?", 0, 1),
+        ("Да. Точно.", 1.5, 2.5),
+        ("Когда? Завтра.", 2.8, 4.6),
+    ]

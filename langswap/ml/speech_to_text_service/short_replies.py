@@ -123,10 +123,12 @@ def recover_short_replies(model, audio, language, words, regions):
 
 
 def split_at_replies(bucket, start, end, previous_end):
-    """Preserve a pause before a recovered reply even when VAD joined two turns."""
+    """Keep word-level pauses on either side of a recovered turn."""
     first = 0
     for i, word in enumerate(bucket):
-        if not word.get("recovered"):
+        # Stop at the next pause too. A question from the next speaker must
+        # not become part of the recovered answer's voice reference.
+        if not (word.get("recovered") or bucket[first].get("recovered")):
             continue
         onset = word["start"]
         if i == 0:
