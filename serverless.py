@@ -41,7 +41,7 @@ def handler(job):
 
     # Call the shared process_translation function
     if "update_request" in input:
-        process_update_translation(input, progress_callback)
+        return process_update_translation(input, progress_callback)
     return process_translation(input, progress_callback)
 
 

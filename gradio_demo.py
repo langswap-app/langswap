@@ -14,7 +14,6 @@ intermediate artifacts and the final dubbed video are written under
 from __future__ import annotations
 
 import argparse
-import hashlib
 import logging
 import os
 import traceback
@@ -29,9 +28,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from langswap import backends, editor
+from langswap.screen_text import MODES as SCREEN_MODES, render_saved
 from langswap.file_repository import LocalOnlyFileRepository
 from langswap.pipeline_models.models import TranslationPipelineConfig
-from langswap.translation_pipeline import VideoTranslationPipeline
+from langswap.translation_pipeline import VideoTranslationPipeline, local_job_id
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("langswap.gradio")
@@ -47,11 +47,6 @@ TTS_ENGINES = backends.options("tts")
 ASR_BACKENDS = backends.options("asr")
 TRANSLATION_BACKENDS = backends.options("translation")
 DUBBING_ALGOS = backends.options("dubbing")
-
-
-def _public_id(video_path: str) -> str:
-    """Derive a stable ID from the input path so caches survive re-runs."""
-    return hashlib.md5(str(video_path).encode("utf-8")).hexdigest()[:12]
 
 
 def _resolve_device(requested: str) -> str:
@@ -81,6 +76,7 @@ def translate_video(
     device: str,
     skip_diarization: bool,
     eleven_api_token: Optional[str],
+    screen_text: str = "off",
     # track_tqdm=False: show only our explicit stage progress below, not every
     # library's internal tqdm (huggingface_hub's cache-check bars would otherwise
     # surface as confusing "Downloading 0/0 B" bars that aren't real downloads).
@@ -100,7 +96,7 @@ def translate_video(
         if not video_path.exists():
             return None, None, None, f"File not found: {video_path}"
 
-        public_id = _public_id(str(video_path))
+        public_id = local_job_id(video_path, BASE_DIR, source_language or None, target_language)
         repo = LocalOnlyFileRepository(public_id, BASE_DIR)
         resolved_device = _resolve_device(device)
 
@@ -126,6 +122,7 @@ def translate_video(
             skip_diarization=skip_diarization,
             asr_backend=asr_backend,
             translation_backend=translation_backend,
+            screen_text=screen_text,
         )
 
         pipeline = VideoTranslationPipeline(config=config, file_repository=repo)
@@ -154,6 +151,8 @@ def translate_video(
             f"Output dir: {repo.directory}\n"
             f"Video: {result_video_path}"
         )
+        if screen_text != "off":
+            status += f"\nScreen text report: {Path(result_video_path).with_suffix('.screen.json')}"
         return result_video_path, source_srt.file_path, translated_srt.file_path, status
 
     except Exception as e:  # noqa: BLE001 — display to user, do not crash UI
@@ -333,6 +332,24 @@ def editor_apply_edits(session: "editor.EditorSession | None", state, edits):
     )
 
 
+def _screen_options():
+    return gr.Dropdown(
+        [(title, mode) for mode, title in SCREEN_MODES.items()], value="off",
+        label="On-screen text", info="Optional. Requires the screen extra and Tesseract. "
+        "Label translation sends recognized text and nearby dialogue to the selected translator.",
+    )
+
+
+def editor_screen_text(session, mode):
+    if session is None:
+        return gr.skip(), "Load a finished job first."
+    try:
+        video = render_saved(session, mode, device=_resolve_device("auto"))
+    except (OSError, ValueError, RuntimeError) as exc:
+        return gr.skip(), str(exc)
+    return str(video), f"Reused the saved audio. Video saved to {video}"
+
+
 def build_editor_tab() -> None:
     """Build the 'Edit translation' tab contents inside the current Blocks."""
     gr.Markdown(
@@ -404,6 +421,9 @@ def build_editor_tab() -> None:
                 apply_btn = gr.Button("Apply edits & re-dub", variant="primary")
         with gr.Column(scale=2):
             result_video = gr.Video(label="Dubbed video")
+            with gr.Accordion("Change on-screen text using the saved dub", open=False):
+                saved_mode = _screen_options()
+                render_btn = gr.Button("Render with saved audio")
             with gr.Accordion("Preview a segment (last applied state)", open=False):
                 segment_dd = gr.Dropdown(choices=[], label="Segment", value=None)
                 orig_audio = gr.Audio(label="Original (cloned source)", type="filepath")
@@ -412,6 +432,8 @@ def build_editor_tab() -> None:
             target_srt_dl = gr.File(label="Translated transcript (.srt)")
     editor_status = gr.Textbox(label="Status", lines=4)
 
+    render_btn.click(editor_screen_text, inputs=[session_state, saved_mode],
+                     outputs=[result_video, editor_status])
     refresh_btn.click(editor_refresh_jobs, inputs=[base_dir_in], outputs=[job_dd])
     load_btn.click(
         editor_load_job,
@@ -472,6 +494,7 @@ def build_translate_tab() -> None:
                     value="",
                 )
 
+            screen_mode = _screen_options()
             run_btn = gr.Button("Translate", variant="primary")
 
         with gr.Column(scale=1):
@@ -485,7 +508,7 @@ def build_translate_tab() -> None:
         inputs=[
             video_in, source_lang, target_lang, tts_engine, asr_backend,
             translation_backend, dubbing_algo, device, skip_diarization,
-            eleven_token,
+            eleven_token, screen_mode,
         ],
         outputs=[video_out, source_srt_out, target_srt_out, status_out],
     )

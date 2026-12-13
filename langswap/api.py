@@ -35,6 +35,17 @@ def get_file(repo, s3_url):
     remote_file = repo.materialize_file(remote_file)
     return remote_file.file_path
 
+def _result_urls(video_translation, source_srt, translated_srt, repo, config):
+    result = {
+        "s3_result_video_url": video_translation.processed_video.s3_url,
+        "s3_source_transcript_url": source_srt.s3_url,
+        "s3_translated_transcript_url": translated_srt.s3_url,
+    }
+    if config.screen_text != "off":
+        result["s3_screen_report_url"] = repo.get_file("resulted_video.screen.json").s3_url
+    return result
+
+
 def process_translation(input, progress_callback=None):
     """
     Core translation processing function that can be used both by RunPod handler
@@ -102,6 +113,8 @@ def process_translation(input, progress_callback=None):
         # forced aligner or the larger ASR is needed (e.g. proper-noun accuracy).
         asr_backend=input.get("asr_backend", "vad"),
         translation_backend=input.get("translation_backend", "llamacpp"),
+        screen_text=input.get("screen_text", "off"),
+        ocr_language=input.get("ocr_language"),
     )
     
     with timed("pipeline_init"):
@@ -138,14 +151,8 @@ def process_translation(input, progress_callback=None):
     update_progress(f"[timing] TOTAL={total:.1f}s :: {summary}")
     update_progress("100% Translation pipeline completed successfully")
 
-    result_video = video_translation.processed_video
-    
-    # Return URLs for both the video and the SRT files
-    return {
-        's3_result_video_url': f'{result_video.s3_url}',
-        's3_source_transcript_url': f'{source_srt.s3_url}',
-        's3_translated_transcript_url': f'{translated_srt.s3_url}'
-    }
+    return _result_urls(video_translation, source_srt, translated_srt, repo, config)
+
 
 def process_update_translation(input, progress_callback=None):
     """
@@ -178,30 +185,22 @@ def process_update_translation(input, progress_callback=None):
     config_file = repo.get_file("config.json")
     config = load_config_from_json(config_file.file_path)
     
-    pipeline = VideoTranslationPipeline(config=config, file_repository=repo)
-    # Second progress update - Transcription
+    pipeline = VideoTranslationPipeline(config=config, file_repository=repo, persist_config=False)
     update_progress("30% Loading cache")
-    video_translation = pipeline.translate_video()
+    # Reconstruct the cached audio and segments. Rendering before applying
+    # edits would translate labels twice and publish the unedited video.
+    pipeline._generate_asr()
+    pipeline._generate_translation()
+    pipeline._generate_speech()
 
-  
-    update_progress("60% Initializing change manager")
-    change_menager = ChangeManager(pipeline, video_translation)
-    
-    video_translation = change_menager.apply_update_translations(TraslationUpdate.from_pairs(update_translation_collection))
-    update_progress("90% Apply changes")
+    update_progress("60% Applying changes")
+    manager = ChangeManager(pipeline, pipeline.video_translation)
+    pipeline.video_translation = manager.apply_update_translations(
+        TraslationUpdate.from_pairs(update_translation_collection)
+    )
     update_progress("95% Generating subtitle files")
-    pipeline.video_translation = video_translation
     source_srt, translated_srt = pipeline.generate_srt_files()
-    
-    result_video = video_translation.processed_video
-    
-    
-    # Return URLs for both the video and the SRT files
-    return {
-        's3_result_video_url': f'{result_video.s3_url}',
-        's3_source_transcript_url': f'{source_srt.s3_url}',
-        's3_translated_transcript_url': f'{translated_srt.s3_url}'
-    }
+    return _result_urls(pipeline.video_translation, source_srt, translated_srt, repo, config)
 
 
 def test_video_translation_local(input_file="tests/fixtures/test_input.json"):

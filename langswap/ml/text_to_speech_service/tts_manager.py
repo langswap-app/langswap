@@ -7,7 +7,6 @@ from langswap.file_repository import FileRepository
 from langswap.pipeline_models.models import VideoTranslation
 from langswap.pipeline_models.models import TranslatedTextedSegment
 from langswap.ml.text_to_speech_service.audio_dubbing_manager import AudioDubbingManager
-from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
 
 
 logger = getLogger(__name__)
@@ -47,14 +46,13 @@ class TextToSpeechManager:
     def synthesize_segment(self, segment: TranslatedTextedSegment, target_lang: str, vocals_path: str):
         generated_audio_folder = self._file_repository.subdir("generated_audio")
         file_path = os.path.join(generated_audio_folder, f"{segment.start}_{segment.end}.wav")
-        language = map_language_to_code(target_lang, "whisper")
 
         self._tts_client.generate_audio(
             text=segment.translation,
             source_audio_file=segment.source_file,
             source_text=segment.text,
             save_path=file_path,
-            language=language,
+            language=target_lang,
             duration=segment.end - segment.start
         )
         segment.generated_file = file_path
@@ -103,6 +101,7 @@ class TextToSpeechManager:
 
         new_video_translation = VideoTranslation(
             public_id=video_translation.public_id,
+            source_lang_code=video_translation.source_lang_code,
             source_file=video_translation.source_file,
             extracted_audio=video_translation.extracted_audio,
             background_audio=video_translation.background_audio,

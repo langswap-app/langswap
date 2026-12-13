@@ -157,6 +157,10 @@ class LlamaCppTranslationClient:
         )
         return (out["choices"][0]["message"]["content"] or "").strip()
 
+    def translate_label(self, prompt: str) -> str:
+        self.load_models()
+        return self._generate(prompt)
+
     def _translate_one(self, text: str, src: str, tgt: str) -> str:
         system = (
             f"You are a professional dubbing translator. Translate the line from "

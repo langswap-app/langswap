@@ -75,6 +75,8 @@ See [docs/advanced.md](docs/advanced.md) for the exact GPU install (torch cu130 
 
 ## 📚 Documentation
 
+[On-screen text translation](docs/advanced.md#on-screen-text) is optional. Hide burned-in captions, translate labels or show the final dubbed transcript on screen. You can re-render a saved job without generating audio again.
+
 **[docs/advanced.md](docs/advanced.md)** — model list & overrides, exact pinned install, every env var, Docker build notes, and troubleshooting.
 
 ---

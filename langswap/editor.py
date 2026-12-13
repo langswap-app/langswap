@@ -184,7 +184,7 @@ def load_job(base_dir: str, public_id: str) -> EditorSession:
     )
 
     repo = LocalOnlyFileRepository(public_id, base_dir)
-    pipeline = VideoTranslationPipeline(config=config, file_repository=repo)
+    pipeline = VideoTranslationPipeline(config=config, file_repository=repo, persist_config=False)
     pipeline.video_translation = video_translation
 
     return EditorSession(
@@ -373,9 +373,6 @@ def apply_edits(session: EditorSession, rows: List[list]) -> EditorSession:
             )
 
     if synth or deleted:
-        result_video = os.path.join(job_dir, "resulted_video.mp4")
-        if os.path.exists(result_video):
-            os.remove(result_video)
         video_translation = session.pipeline._merge(session.config.dubbing_algo)
         session.video_translation = video_translation
         session.pipeline.video_translation = video_translation
