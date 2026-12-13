@@ -9,28 +9,32 @@ as the Qwen aligner and more reliably than WhisperX — whose boundaries are onl
 Whisper's own segmentation, which merges/over-splits inconsistently.
 
 Pipeline: faster-whisper transcribes the whole clip with word timestamps; Silero
-VAD finds speech regions; each word is assigned to its VAD region by midpoint;
-segments = VAD regions (accurate edges) carrying their whisper words' text.
+VAD identifies speech gaps for a targeted retry, then groups words by midpoint;
+split a continuous region at a recovered reply after a pause.
 
 Same constructor signature, __enter__/__exit__, and transcribe() return type
 as the other ASR backends.
 """
 
-import os
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
-from langswap.model_config import MODEL_WEIGHTS_DIR
-from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
+import cattrs
 
 # Reuse the structures + pause threshold from the shared types module (single source).
 from langswap.ml.speech_to_text_service.asr_types import (
+    PAUSE_THRESHOLD_SECONDS,
     Output,
     TranscriptionData,
-    PAUSE_THRESHOLD_SECONDS,
 )
-import cattrs
+from langswap.ml.speech_to_text_service.short_replies import (
+    recover_short_replies,
+    split_at_replies,
+)
+from langswap.model_config import MODEL_WEIGHTS_DIR
+from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +55,8 @@ def _group_words_by_vad(words: list[dict], regions: list[tuple]) -> list[dict]:
 
     Each word is assigned to the region containing its midpoint, or — if it falls
     in a gap (whisper text in a VAD-silence) — to the temporally nearest region,
-    so no transcript text is lost.  Segment start/end come from the VAD region
-    (the accurate boundary); text/words come from whisper.
+    so no transcript text is lost.  Use VAD boundaries except at recovered
+    replies, where a merged region can make the dub answer too early.
     """
     if not regions:
         # VAD found nothing usable: one segment spanning the words.
@@ -80,15 +84,13 @@ def _group_words_by_vad(words: list[dict], regions: list[tuple]) -> list[dict]:
         buckets[best].append(w)
 
     segments = []
-    for (rs, re), bucket in zip(regions, buckets):
-        if not bucket:
-            continue
+    for start, end, group in split_at_replies(buckets, regions):
         segments.append({
-            "text": " ".join(w["word"] for w in bucket).strip(),
-            "start": float(rs),
-            "end": float(re),
-            "words": bucket,
-            "speaker": bucket[0].get("speaker", "SPEAKER_00"),
+            "text": " ".join(w["word"] for w in group).strip(),
+            "start": float(start),
+            "end": float(end),
+            "words": group,
+            "speaker": group[0].get("speaker", "SPEAKER_00"),
         })
     return segments
 
@@ -221,6 +223,8 @@ class VADWhisperASR:
                 return_seconds=True,
             )
         regions = [(t["start"], t["end"]) for t in ts]
+
+        words = recover_short_replies(self.asr_model, audio, detected_language, words, regions)
 
         # 3. Diarize at word level, then group words by VAD region.
         audio_end = words[-1]["end"] if words else (len(audio) / 16000.0)
