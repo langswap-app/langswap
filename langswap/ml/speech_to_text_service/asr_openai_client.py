@@ -1,16 +1,11 @@
-import os
 import logging
+import os
 from pathlib import Path
 
-import cattrs
-
+from langswap.ml.speech_to_text_service.asr_types import Output
+from langswap.ml.speech_to_text_service.segmentation import segment_words
 from langswap.model_config import MODEL_WEIGHTS_DIR
 from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
-from langswap.ml.speech_to_text_service.asr_types import (
-    Output,
-    TranscriptionData,
-    _group_words_into_segments,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +48,7 @@ class OpenAIASRClient:
         if not skip_diarization and not os.path.exists(self.model_path_diarization):
             raise FileNotFoundError(
                 f"Diarization model not found at: {self.model_path_diarization}\n"
-                "Please set HF_TOKEN — the pyannote diarization model downloads automatically on first use."
+                "Please set HF_TOKEN to download the diarization model on first use."
             )
 
         self.load_models()
@@ -89,7 +84,7 @@ class OpenAIASRClient:
 
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
-            raise EnvironmentError(
+            raise OSError(
                 "OPENAI_API_KEY env var is not set. "
                 "Set it in your .env file or shell environment."
             )
@@ -101,6 +96,7 @@ class OpenAIASRClient:
         except ImportError:
             try:
                 import whisperx
+
                 DiarizationPipeline = whisperx.DiarizationPipeline  # type: ignore[attr-defined]
             except Exception as e:
                 raise ImportError(
@@ -177,27 +173,24 @@ class OpenAIASRClient:
         # 3. Diarize + assign speakers per word
         if not self.skip_diarization and self.diarize_model is not None:
             import whisperx
+
             audio = whisperx.load_audio(source_file)
             diarize_df = self.diarize_model(audio, num_speakers=num_speakers)
-            transcript_result = whisperx.assign_word_speakers(diarize_df, transcript_result)
+            transcript_result = whisperx.assign_word_speakers(
+                diarize_df, transcript_result
+            )
         else:
             for seg in transcript_result["segments"]:
                 seg["speaker"] = "SPEAKER_00"
                 for w in seg["words"]:
                     w["speaker"] = "SPEAKER_00"
 
-        # 4. Group words (with speaker info) into segments
-        words_with_speakers = transcript_result["segments"][0]["words"]
-        segments = _group_words_into_segments(words_with_speakers)
-        full_text_out = " ".join(w["word"] for w in words_with_speakers)
-
-        final_response = {
-            "detected_language": detected_language,
-            "device": "cpu",
-            "model": f"openai/{self.model}",
-            "transcription": full_text_out,
-            "translation": "",
-            "segments": segments,
-        }
-        result_data = {"status": "finished", "output": final_response}
-        return cattrs.structure(result_data, TranscriptionData).output
+        words = transcript_result["segments"][0]["words"]
+        return Output(
+            detected_language=detected_language,
+            device="cpu",
+            model=f"openai/{self.model}",
+            transcription=" ".join(w["word"] for w in words),
+            translation="",
+            segments=segment_words(words),
+        )
