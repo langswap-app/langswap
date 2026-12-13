@@ -9,28 +9,29 @@ as the Qwen aligner and more reliably than WhisperX — whose boundaries are onl
 Whisper's own segmentation, which merges/over-splits inconsistently.
 
 Pipeline: faster-whisper transcribes the whole clip with word timestamps; Silero
-VAD finds speech regions; each word is assigned to its VAD region by midpoint;
+VAD identifies speech gaps for a targeted retry, then groups words by midpoint;
 segments = VAD regions (accurate edges) carrying their whisper words' text.
 
 Same constructor signature, __enter__/__exit__, and transcribe() return type
 as the other ASR backends.
 """
 
-import os
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
-from langswap.model_config import MODEL_WEIGHTS_DIR
-from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
+import cattrs
 
 # Reuse the structures + pause threshold from the shared types module (single source).
 from langswap.ml.speech_to_text_service.asr_types import (
+    PAUSE_THRESHOLD_SECONDS,
     Output,
     TranscriptionData,
-    PAUSE_THRESHOLD_SECONDS,
 )
-import cattrs
+from langswap.ml.speech_to_text_service.short_replies import recover_short_replies
+from langswap.model_config import MODEL_WEIGHTS_DIR
+from langswap.utils.ml_processing.lang2code_mapper import map_language_to_code
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +222,8 @@ class VADWhisperASR:
                 return_seconds=True,
             )
         regions = [(t["start"], t["end"]) for t in ts]
+
+        words = recover_short_replies(self.asr_model, audio, detected_language, words, regions)
 
         # 3. Diarize at word level, then group words by VAD region.
         audio_end = words[-1]["end"] if words else (len(audio) / 16000.0)
