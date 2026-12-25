@@ -105,6 +105,46 @@ Useful flags:
 
 Output: `data/<id>/resulted_video.mp4`, plus `source_transcript.srt` and `translated_transcript.srt`.
 
+### On-screen text
+
+The default `off` keeps the picture as it is. No OCR, extra video encode or screen dependencies are needed. For other modes, add the `screen` extra to your usual install and supply FFmpeg, Tesseract 5, source language data and fonts for the target script.
+
+```bash
+# Debian/Ubuntu example. Choose the packs and fonts your videos need.
+sudo apt install ffmpeg tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus fontconfig fonts-noto-core fonts-noto-cjk libgl1 libegl1
+# macOS alternative
+brew install ffmpeg tesseract tesseract-lang
+
+tesseract --list-langs
+uv pip install -e ".[gpu,screen]"  # or ".[api,screen]" for hosted models
+```
+
+| `--screen-text` | Dialogue captions | Titles, names and labels |
+| --- | --- | --- |
+| `off` | Keep | Keep |
+| `hide` | Hide matched lettering | Keep |
+| `labels` | Hide matched lettering | Translate |
+| `all` | Show final dubbed words | Translate |
+
+```bash
+# Start a new job
+python main.py local talk.mp4 english russian --screen-text all
+
+# Change the picture on an existing job, including older jobs
+python main.py screen data/<id> --screen-text hide
+python main.py screen data/<id> --screen-text all --ocr-language rus+eng
+```
+
+In Gradio, select **On-screen text** for a new translation or load a completed job in the editor. Apply transcript edits before exporting another version. The `screen` command reuses the finished dub, timing and saved edits. It skips ASR, speech translation, synthesis and mixing. The API accepts `screen_text` and `ocr_language` on video jobs. The worker image needs the same optional dependencies.
+
+OCR runs locally. It uses the supplied source language or the speech recognizer's detection. Use `--ocr-language` for mixed scripts, custom packs or a different written language. The override selects the OCR data only. Use the correct source language for label translation. There is no separate list of supported language pairs. Availability depends on the installed OCR data, target fonts and selected models. Missing or unsupported resources produce an error or a review entry. Select `off` to keep the original picture.
+
+The tracker and masking logic adapt [HaiTiger23's Studio work in #17](https://github.com/langswap-app/langswap/pull/17). Matching uses both time and source words. Captions reuse the same final text as `translated_transcript.srt`. When one sentence spans several captions, the split is approximate. Only independent labels need an additional model call. With a hosted translator, the provider receives the label and nearby source dialogue as text. This stage sends no video frames. A saved job defaults to its own backend. Use `screen --translation openai` or `screen --translation llamacpp` to override it for one export. The OpenAI client also accepts `OPENAI_TRANSLATION_MODEL` (default `gpt-4o-mini`) and the SDK's `OPENAI_BASE_URL`.
+
+New enabled jobs retain `dub_without_text.mp4` locally. The final output is `resulted_video.mp4`. The separate command writes `screen-<mode>.mp4` or returns the clean dub for `off`. A matching `.screen.json` report lists time ranges, source boxes, replacements, transcript indices, review items and stage timings. Enabled API jobs return `s3_screen_report_url`. The local `screen_ocr.json` cache is keyed by the input bytes and OCR pack. Delete it after replacing model data under the same name.
+
+Review the export before sharing it. Small, moving or brief text can escape detection. Uncertain regions can remain visible. Inpainting may soften backgrounds, and hiding lettering can leave the original backing plate. A spoken line missing from ASR can be treated as a label. Rendering re-encodes the picture and copies audio packets.
+
 ---
 
 ## 5. Run the Gradio demo (`gradio_demo.py`)

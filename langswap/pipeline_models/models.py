@@ -63,6 +63,8 @@ class TranslationPipelineConfig:
     skip_diarization: bool = field(default=False)  # Skip speaker diarization (useful when pyannote models unavailable)
     asr_backend: str = field(default="vad")  # "vad" | "openai"
     translation_backend: str = field(default="llamacpp")  # "llamacpp" | "openai"
+    screen_text: str = "off"
+    ocr_language: Optional[str] = None
 
 
 

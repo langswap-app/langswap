@@ -20,10 +20,10 @@ class OpenAITranslationClient:
     def __init__(
         self,
         device: str = "cpu",
-        model: str = "gpt-4o-mini",
+        model: str | None = None,
     ):
         self.device = device
-        self.model = model
+        self.model = model or os.getenv("OPENAI_TRANSLATION_MODEL", "gpt-4o-mini")
         self._client = None
 
     # ------------------------------------------------------------------
@@ -49,6 +49,17 @@ class OpenAITranslationClient:
     # ------------------------------------------------------------------
     # Translation
     # ------------------------------------------------------------------
+
+    def translate_label(self, prompt: str) -> str:
+        if self._client is None:
+            self.load_models()
+        response = self._client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=256,
+        )
+        return (response.choices[0].message.content or "").strip()
 
     def translate(
         self,

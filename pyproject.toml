@@ -81,6 +81,15 @@ runpod = ["runpod"]
 # Modal deployment surface (modal_app.py), driven from a dev machine.
 modal = ["modal", "fastapi"]
 
+# Optional on-screen translation. Tesseract and fonts are system packages.
+screen = [
+    "av>=16",
+    "langcodes[data]>=3.4",
+    "opencv-python-headless",
+    "regex",
+    "skia-python>=144",
+]
+
 dev = [
     "pytest",
     "ruff",
