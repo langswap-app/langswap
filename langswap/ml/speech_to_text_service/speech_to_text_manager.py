@@ -1,18 +1,17 @@
-import os
 import json
-from typing import List, Dict
+import os
+from concurrent.futures import ThreadPoolExecutor
 from logging import getLogger
+from pathlib import Path
 
-from langswap.ml.ffmpeg import FFmpegClient
 from langswap.file_repository import FileRepository
-from langswap.pipeline_models.models import RemoteFile
-from langswap.pipeline_models.models import TextedSegment, VideoTranslation
+from langswap.ml.ffmpeg import FFmpegClient
+from langswap.pipeline_models.models import RemoteFile, TextedSegment, VideoTranslation
 
 logger = getLogger(__name__)
 
 
 class SpeechToTextManager:
-
     def __init__(
         self,
         language,
@@ -36,18 +35,30 @@ class SpeechToTextManager:
         self.public_id = public_id
 
         from langswap.model_pool import get_or_create
+
         if backend == "vad":
             # faster-whisper + Silero VAD segmentation. No forced aligner, no
             # per-language model — the lightweight default.
             from langswap.ml.speech_to_text_service.asr_vad_client import VADWhisperASR
+
             self._asr_client = get_or_create(
                 ("asr", "vad", device, language, skip_diarization),
-                lambda: VADWhisperASR(device=device, language=language, skip_diarization=skip_diarization))
+                lambda: VADWhisperASR(
+                    device=device, language=language, skip_diarization=skip_diarization
+                ),
+            )
         elif backend == "openai":
-            from langswap.ml.speech_to_text_service.asr_openai_client import OpenAIASRClient
-            self._asr_client = OpenAIASRClient(device=device, language=language, skip_diarization=skip_diarization)
+            from langswap.ml.speech_to_text_service.asr_openai_client import (
+                OpenAIASRClient,
+            )
+
+            self._asr_client = OpenAIASRClient(
+                device=device, language=language, skip_diarization=skip_diarization
+            )
         else:
-            raise ValueError(f"Unknown ASR backend: {backend!r}. Use 'vad' or 'openai'.")
+            raise ValueError(
+                f"Unknown ASR backend: {backend!r}. Use 'vad' or 'openai'."
+            )
         self._file_repository = file_repository
         self.logger = logger
 
@@ -55,153 +66,114 @@ class SpeechToTextManager:
 
     def _get_audio_file(self, video_translation: VideoTranslation) -> str:
         """Gets the audio file path, extracting it from video if necessary."""
-        base, extension = os.path.splitext(video_translation.source_file.file_path)
-        if extension.lower().lstrip('.') in self.audio_extensions: # Ensure comparison is case-insensitive and handles extensions like .MP3
+        _, extension = os.path.splitext(video_translation.source_file.file_path)
+        if (
+            extension.lower().lstrip(".") in self.audio_extensions
+        ):  # Ensure comparison is case-insensitive and handles extensions like .MP3
             return video_translation.source_file.file_path
         else:
-            audio_remote_file = self._extract_audio(video_translation.source_file.file_path)
+            audio_remote_file = self._extract_audio(
+                video_translation.source_file.file_path
+            )
             # Assuming _extract_audio returns a RemoteFile and its path needs to be saved/retrieved
             # If _extract_audio already saves and returns the path, this might simplify
             return self._file_repository.save_file(audio_remote_file).file_path
 
-    def _separate_vocals_and_background(self, audio_file_path: str) -> Dict[str, str]:
+    def _separate_vocals_and_background(self, audio_file_path: str) -> dict[str, str]:
         """Separates vocals from background audio using Demucs."""
-        self.logger.file_logger.info('Step: Demucs separation')
-        from langswap.model_pool import get_or_create
+        self.logger.file_logger.info("Step: Demucs separation")
         from langswap.ml.text_to_speech_service.demucs_client import DemucsClient
+        from langswap.model_pool import get_or_create
+
         demucs_client = get_or_create("demucs", lambda: DemucsClient())
-        background_paths = demucs_client.separate(audio_file_path, self._file_repository.subdir('background_files'))
-        self._file_repository.save_dir(self._file_repository.subdir('background_files'))
+        background_paths = demucs_client.separate(
+            audio_file_path, self._file_repository.subdir("background_files")
+        )
+        self._file_repository.save_dir(self._file_repository.subdir("background_files"))
         return {name: path for path, name in background_paths}
 
-    def _load_or_transcribe_audio(self, vocal_file_path: str, num_speakers: int = None) -> tuple[list, str]:
-        """Transcribes audio or loads existing transcription from cache."""
-        raw_transcribed_file_name = "raw_transcribed_info.json"
-        lang_detect_file_name = "lang_detect_info.json"
+    def _load_or_transcribe_audio(
+        self, audio_path: str, num_speakers: int | None = None
+    ) -> tuple[list[TextedSegment], str]:
+        """ASR owns segmentation. Preserve the editor's finalized rows on resume."""
+        directory = Path(self._file_repository.directory)
+        raw = directory / "raw_transcribed_info.json"
+        final = directory / "splitted_sentences_pauses.json"
+        language = directory / "lang_detect_info.json"
 
-        log_text_path = os.path.join(self._file_repository.directory, raw_transcribed_file_name)
-        log_lang_path = os.path.join(self._file_repository.directory, lang_detect_file_name)
-
-        source_lang_code = None # Initialize to None
-        json_segments = []
-
-        if os.path.exists(log_text_path) and os.path.exists(log_lang_path):
-            self.logger.file_logger.info('Getting info from cached transcribed samples')
-            with open(log_text_path, encoding="utf-8") as f_text, open(log_lang_path, encoding="utf-8") as f_lang:
-                json_segments = json.load(f_text)
-                detect_lang_data = json.load(f_lang)
-                source_lang_code = detect_lang_data["detected_language"]
+        cached = final if final.exists() else raw
+        if final.exists() and not language.exists():
+            raise ValueError("Missing language metadata for the saved transcript.")
+        from_cache = cached.exists() and language.exists()
+        if from_cache:
+            rows = json.loads(cached.read_text(encoding="utf-8"))
+            detected = json.loads(language.read_text(encoding="utf-8"))[
+                "detected_language"
+            ]
         else:
-            self.logger.file_logger.info('Transcribing audio and caching results')
-            with self._asr_client as asr_client:
-                transcription = asr_client.transcribe(vocal_file_path, num_speakers=num_speakers)
-                source_lang_code = transcription.detected_language
-                json_segments = [{"text": seg.text, "start": seg.start, "end": seg.end, "speaker": seg.speaker} for seg in transcription.segments]
-                detect_lang_data = {"detected_language": source_lang_code}
+            with self._asr_client as client:
+                result = client.transcribe(audio_path, num_speakers=num_speakers)
+            rows = [
+                {"text": s.text, "start": s.start, "end": s.end, "speaker": s.speaker}
+                for s in result.segments
+            ]
+            detected = result.detected_language
 
-                self.logger.log_json(file_name=lang_detect_file_name, data=detect_lang_data)
-                self.logger.log_json(file_name=raw_transcribed_file_name, data=json_segments)
+        if not rows:
+            raise ValueError("No speech detected in the input audio.")
+        if not final.exists():
+            translations = directory / "translations.json"
+            if translations.exists():
+                saved = json.loads(translations.read_text(encoding="utf-8"))
+                if [s["text"] for s in saved] != [s["text"] for s in rows]:
+                    raise ValueError(
+                        "Saved translations do not match the transcript. Start a new job."
+                    )
+            if not from_cache:
+                self._save_json(language.name, {"detected_language": detected})
+                self._save_json(raw.name, rows)
+            self._save_json(final.name, rows)
+        return [TextedSegment(**row) for row in rows], detected
 
-                # Save files to repository
-                self._file_repository.save_file(self._file_repository.get_file(raw_transcribed_file_name))
-                self._file_repository.save_file(self._file_repository.get_file(lang_detect_file_name))
+    def _save_json(self, name: str, data) -> None:
+        self.logger.log_json(file_name=name, data=data)
+        self._file_repository.save_file(self._file_repository.get_file(name))
 
-        return json_segments, source_lang_code
-
-    def _load_or_remap_segments(self, raw_json_segments: list) -> List[TextedSegment]:
-        """Remaps pauses in transcribed segments or loads existing remapped segments from cache."""
-        remapped_file_name = "splitted_sentences_pauses.json"
-        log_text_path = os.path.join(self._file_repository.directory, remapped_file_name)
-
-        segments = []
-
-        if os.path.exists(log_text_path):
-            self.logger.file_logger.info('Getting info from cached remapped segments')
-            with open(log_text_path, encoding="utf-8") as f:
-                loaded_json_segments = json.load(f)
-            for seg_data in loaded_json_segments:
-                segments.append(TextedSegment(**seg_data))
-        else:
-            self.logger.file_logger.info('Remapping segments and caching results')
-            segments = self._remap_pauses(raw_json_segments)
-            json_to_save = [{"text": seg.text, "start": seg.start, "end": seg.end, "speaker": seg.speaker} for seg in segments]
-            self.logger.log_json(file_name=remapped_file_name, data=json_to_save)
-            self._file_repository.save_file(self._file_repository.get_file(remapped_file_name))
-
-        return segments
-
-    def extract_and_transcribe(self, video_translation: VideoTranslation, num_speakers: int = None) -> VideoTranslation:
-        """
-        Orchestrates the speech-to-text pipeline for a given video/audio.
-
-        Extracts audio, separates vocals, transcribes speech, remaps pauses for segmentation,
-        and handles caching of intermediate results.
-        """
-        print(f"Extracting and transcribing audio file: {video_translation.source_file.file_path}. Language configured at ASR client initialization: {self._asr_client.language}")
+    def extract_and_transcribe(
+        self, video_translation: VideoTranslation, num_speakers: int | None = None
+    ) -> VideoTranslation:
+        audio_path = self._get_audio_file(video_translation)
         if num_speakers is not None:
             num_speakers = int(num_speakers)
 
-        import threading
+        # Decode the original mix while Demucs prepares the voice references.
+        # Join the worker on every exit, including empty recognition and errors.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stems = pool.submit(self._separate_vocals_and_background, audio_path)
+            segments, language = self._load_or_transcribe_audio(
+                audio_path, num_speakers
+            )
+            background_files = stems.result()
 
-        # 1. Get audio file (extract if video)
-        audio_file_path = self._get_audio_file(video_translation)
-
-        # 2 & 3: Run Demucs and Whisper concurrently.
-        # Demucs (PyTorch/GPU) runs in a thread while Whisper (CTranslate2/GPU) runs in the
-        # main thread — both release the GIL during CUDA computation so they genuinely
-        # overlap. Whisper transcribes the raw audio (pre-separation), which for typical
-        # speech clips is identical to transcribing the demucs vocals stem. Demucs output
-        # is still needed for: vocals.wav (TTS reference audio) and background stems
-        # (drums/bass/other for re-mixing). This saves ~1s vs sequential execution.
-        _bg_result: list = [None]
-        _bg_error: list = [None]
-
-        def _run_demucs() -> None:
-            try:
-                _bg_result[0] = self._separate_vocals_and_background(audio_file_path)
-            except Exception as exc:
-                _bg_error[0] = exc
-
-        demucs_thread = threading.Thread(target=_run_demucs, daemon=True)
-        demucs_thread.start()
-
-        # Transcribe raw audio while Demucs runs in the background.
-        raw_transcribed_segments, source_lang_code = self._load_or_transcribe_audio(audio_file_path, num_speakers)
-
-        demucs_thread.join()
-        if _bg_error[0] is not None:
-            raise _bg_error[0]
-        background_files = _bg_result[0]
-
-        # 4. Remap pauses in segments (or load from cache)
-        final_segments = self._load_or_remap_segments(raw_transcribed_segments)
-
-        # Construct the RemoteFile object for extracted_audio if needed by VideoTranslation
-        # This part depends on whether VideoTranslation.extracted_audio expects a path or a RemoteFile object.
-        # Assuming it expects a RemoteFile object and audio_file_path is the path to it.
-        # We might need to adjust how `audio_file_path` is obtained or passed if it needs to be a RemoteFile object earlier.
-        # For now, let's assume `_get_audio_file` returns a path, and we create a RemoteFile if the original was video.
-        extracted_audio_remote_file = None
-        _base, extension = os.path.splitext(video_translation.source_file.file_path)
-        if not (extension.lower().lstrip('.') in self.audio_extensions):
-             # If it was a video, audio_file_path is the path to the extracted audio.
-             # We need to construct a RemoteFile object for it.
-             # This assumes the extracted audio file name matches what _extract_audio uses.
-             # This part might need refinement based on how RemoteFile objects are managed for extracted files.
-            extracted_audio_remote_file = self._file_repository.get_file(os.path.basename(audio_file_path))
-
-
+        source = video_translation.source_file
+        extracted = (
+            source
+            if audio_path == source.file_path
+            else self._file_repository.get_file(os.path.basename(audio_path))
+        )
         return VideoTranslation(
-            source_lang_code=source_lang_code,
+            source_lang_code=language,
             public_id=video_translation.public_id,
-            source_file=video_translation.source_file,
-            extracted_audio=extracted_audio_remote_file if extracted_audio_remote_file else video_translation.source_file, # Or adjust based on actual needs
+            source_file=source,
+            extracted_audio=extracted,
             background_audio=background_files,
-            recognized_texts=final_segments,
+            recognized_texts=segments,
             processed_video=video_translation.processed_video,
         )
 
-    def _extract_audio(self, video_file_path, audio_file_name='extracted_audio.wav') -> RemoteFile:
+    def _extract_audio(
+        self, video_file_path, audio_file_name="extracted_audio.wav"
+    ) -> RemoteFile:
         """
         Extracts the audio track from a video file using FFmpeg.
 
@@ -211,76 +183,10 @@ class SpeechToTextManager:
         output_file = self._file_repository.get_file(audio_file_name)
         # extract_audio raises if ffmpeg produced no output, so reaching here means
         # success; only surface ffmpeg's stderr when it actually wrote something.
-        _out, err = ffmpeg_client.extract_audio(video_file_path,
-                                                output_file.file_path,
-                                                time_limit=60)
+        _out, err = ffmpeg_client.extract_audio(
+            video_file_path, output_file.file_path, time_limit=60
+        )
         if err:
             logger.debug("ffmpeg extract_audio stderr: %s", err)
 
         return output_file
-
-    def _remap_pauses(self, entries: List[Dict], pause_threshold=0.25, max_length=5, min_length=3):
-        """
-        Merges raw transcribed segments into more coherent sentences or phrases.
-
-        Combines segments based on pause duration, speaker consistency, and segment length.
-        """
-        # algorithm to merge sentences according to the threshold
-        pairs = []
-        prev_end = entries[0]['end']
-        start_idx = entries[0]['start']
-        cur_pair = [entries[0]]
-        cur_speaker = entries[0]['speaker']
-        check_is_text = lambda x: len([i for i in x if i.isalpha()]) > 0
-
-        for cur_sample in entries[1:]:
-            if not check_is_text(cur_sample['text']):
-                continue
-            conditions = [
-                # A linguistically meaningful silence ends the current segment so the
-                # gap survives as an inter-segment pause: merge_timestamps_stretch_whole
-                # reinserts silence only *between* segments, never inside one. The split
-                # is intentionally NOT gated on min_length — a long pause after a short
-                # utterance must still be preserved, otherwise the dub drifts ahead of
-                # the source (this gating is what broke pause handling on Qwen ASR).
-                (cur_sample['start'] - prev_end) >= pause_threshold,
-                # we have collected max length of audio
-                (prev_end - start_idx > max_length),
-                # speaker changed
-                cur_speaker != cur_sample['speaker'],
-                ]
-            # если пауза достаточно длинная и при этом мы собрали уже около 5 секунд или уже собрали больше 15 секунд
-            if any(conditions):
-                pairs.append(
-                    TextedSegment(
-                    text=" ".join([s['text'] for s in cur_pair]),
-                    start=start_idx,
-                    end=prev_end,
-                    speaker=cur_speaker
-                    )
-                )
-                cur_pair = [cur_sample]
-                prev_end = cur_sample['end']
-                start_idx = cur_sample['start']
-
-                cur_speaker = cur_sample['speaker']
-            else:
-                cur_pair.append(cur_sample)
-                prev_end = cur_sample['end']
-
-        if cur_pair:
-            pairs.append(
-                    TextedSegment(
-                    text=" ".join([s['text'] for s in cur_pair]),
-                    start=start_idx,
-                    end=prev_end,
-                    speaker=cur_speaker
-                    )
-                )
-        # last sample use case - sometimes it is too short and should be better merged with a previous one
-        last_sample = pairs[-1]
-        if last_sample.end - last_sample.start < 3 and len(pairs) > 1:
-            pairs[-2].text = pairs[-2].text + " " + last_sample.text
-            pairs[-2].end = last_sample.end
-            pairs.pop()
-        return pairs
